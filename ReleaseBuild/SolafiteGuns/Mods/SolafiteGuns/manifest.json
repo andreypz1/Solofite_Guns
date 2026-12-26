@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ToniMacaroni/RedLoader/main/MetadataSchema.json",
+  "author": "Andrey_PZ",
+  "description": "Lets the Weapon Plater solafite-plate weapons that vanilla forbids: the stun baton and the combat knife, with their own buffs.",
+  "gameVersion": "1.0",
+  "id": "SolafiteGuns",
+  "loaderVersion": "0.8.6",
+  "name": "Solafite Guns",
+  "platform": "Universal",
+  "type": "Mod",
+  "url": "...",
+  "version": "1.0.0"
+}
