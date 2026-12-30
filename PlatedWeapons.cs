@@ -16,8 +16,8 @@ internal sealed class WeaponDef
 {
     public string Label;                 // used in log lines and for the name of the layout slot
     public string NameKey;               // part of ItemData.Name (case-insensitive); an exact match wins
-    public string LayoutDonorKey;
-    public string RackDonorKey;          // донор слота стеллажа; если пусто — берётся LayoutDonorKey// part of the name of the plater slot to copy for this weapon
+    public string LayoutDonorKey;        // часть имени слота станка, который копируем под это оружие
+    public string RackDonorKey;          // донор слота стеллажа; если пусто — берётся LayoutDonorKey
     public float DamageBonus;            // 0.30 = +30 % once plated
     public string[] SkipRenderers = new string[0]; // renderers whose name contains one of these are never painted
 
@@ -142,6 +142,8 @@ internal static class PlatedWeapons
         InstanceMaterialsOnly = true,
         NoPlaterSlot = true,
         SlotModelName = "Stick(Clone)",
+        SlotEuler = new Vector3(-95f, 5f, 0f),
+        SlotOffset = new Vector3(0f, 0.13f, -0.01f),
         RackEuler = new Vector3(90f, -25f, 0f),
         RackOffset = new Vector3(-0.02f, -0.04f, 0.01f),
     };
@@ -167,6 +169,21 @@ internal static class PlatedWeapons
     public static readonly WeaponDef[] All = { Baton, Knife, Shovel, Repair, UpgradedStick, StickInput };
 
     private static readonly Dictionary<int, WeaponDef> ById = new Dictionary<int, WeaponDef>();
+    private static float _nextPrepare;
+    private static readonly List<ItemPlatingStructure> _platers = new List<ItemPlatingStructure>();
+
+    // Список наполняет Awake-хук, чтобы Prepare не сканировал сцену второй раз.
+    internal static void TrackPlater(ItemPlatingStructure s)
+    {
+        if (s == null || s.gameObject == null || !s.gameObject.scene.IsValid()) return;
+        if (s.TryCast<GoldArmorPlatingStructure>() != null) return;
+        for (int i = _platers.Count - 1; i >= 0; i--)
+        {
+            if (_platers[i] == null) { _platers.RemoveAt(i); continue; }
+            if (_platers[i].Pointer == s.Pointer) return;
+        }
+        _platers.Add(s);
+    }
 
     public static WeaponDef Get(int itemId) => ById.TryGetValue(itemId, out var def) ? def : null;
     public static bool IsCustom(int itemId) => ById.ContainsKey(itemId);
@@ -194,6 +211,9 @@ internal static class PlatedWeapons
         bool pending = false;
         foreach (var w in All) if (!w.Prepared) pending = true;
         if (!pending) return;
+        // Скан ItemData ~145 мс и зовётся из двух Awake-патчей. Не чаще раза в секунду.
+        if (Time.unscaledTime < _nextPrepare) return;
+        _nextPrepare = Time.unscaledTime + 1f;
 
         ItemData donor = null;
         var best = new Dictionary<WeaponDef, ItemData>();
@@ -251,8 +271,13 @@ internal static class PlatedWeapons
             RLog.Msg($"[{w.Label}] prepared: '{data.Name}' id={w.Id}");
         }
 
-        foreach (var s in Resources.FindObjectsOfTypeAll<ItemPlatingStructure>())
+        // Станки, которые успели проснуться до того, как дефы подготовились.
+        for (int i = _platers.Count - 1; i >= 0; i--)
+        {
+            var s = _platers[i];
+            if (s == null) { _platers.RemoveAt(i); continue; }
             AddToStructure(s);
+        }
     }
 
     // An exact name match beats a partial one; among partial matches the shorter name wins.
@@ -344,8 +369,9 @@ internal static class PlatedWeapons
         }
     }
 
-    // id должен стоять в whitelist на ТОЙ ЖЕ позиции, что и его шаблон слота:
-    // нативный PlateItem индексует шаблоны позицией id в списке.
+    // Вставляем id на позицию его шаблона слота, если она известна. Исходная гипотеза
+    // (нативный PlateItem индексует шаблоны позицией id) не подтвердилась: у ванили
+    // порядок valid и templates различается. Порядок сохранён как проверенный рабочим.
     internal static void InsertValidId(ItemPlatingStructure s, WeaponDef w)
     {
         var list = s._validUpgradeableItems;
@@ -609,6 +635,8 @@ internal static class PlatedWeapons
     }
 
     private static Transform _gatheringLocator;
+    private sealed class AnimPaint { public Transform Model; public float At; }
+    private static readonly Dictionary<System.IntPtr, AnimPaint> _animPainted = new Dictionary<System.IntPtr, AnimPaint>();
     private static float _nextAnimationPoll;
     private static float _nextLocatorSearch;
 
@@ -639,15 +667,16 @@ internal static class PlatedWeapons
             var model = _gatheringLocator.Find(def.AnimationModelName);
             if (model == null) continue;
 
-            var renderer = model.GetComponent<Renderer>();
-            if (renderer == null) continue;
+            // Раньше painted читался только с корневого Renderer, а красятся все дети,
+            // поэтому ApplyGold шёл каждые 0.2 с всю разделку. Кэш + перепроверка раз в 2 с.
+            var ptr = model.Pointer;
+            if (_animPainted.TryGetValue(ptr, out var ap) && ap.Model != null &&
+                Time.unscaledTime - ap.At < 2f) continue;
 
-            bool painted = false;
-            foreach (var m in renderer.sharedMaterials)
-                if (m != null && m.HasProperty("_GoldAmount") && m.GetFloat("_GoldAmount") > 0.5f) painted = true;
-            if (painted || !IsToolPlated(def)) continue;
+            if (!IsToolPlated(def)) continue;
 
             ApplyGold(def, model.gameObject, true, false);
+            _animPainted[ptr] = new AnimPaint { Model = model, At = Time.unscaledTime };
             RLog.Msg($"[{def.Label}] animation model '{def.AnimationModelName}' painted");
         }
     }
@@ -666,6 +695,18 @@ internal static class PlatedWeapons
     }
 
     private static readonly Dictionary<int, float> _invCheckedAt = new Dictionary<int, float>();
+    private sealed class PathRef { public ItemInstanceManager Mgr; public string Path; }
+    private static readonly Dictionary<System.IntPtr, PathRef> _paths = new Dictionary<System.IntPtr, PathRef>();
+
+    private static string ManagerPath(ItemInstanceManager m)
+    {
+        var ptr = m.Pointer;
+        if (_paths.TryGetValue(ptr, out var pr) && pr.Mgr != null) return pr.Path;
+        string path = m.name;
+        for (var t = m.transform.parent; t != null; t = t.parent) path = t.name + "/" + path;
+        _paths[ptr] = new PathRef { Mgr = m, Path = path };
+        return path;
+    }
     private static readonly Dictionary<int, bool> _invPlated = new Dictionary<int, bool>();
 
     // True when the player's inventory holds a plated item of this weapon. Storage containers are
@@ -720,14 +761,10 @@ internal static class PlatedWeapons
         return false;
     }
 
-    // True when the player's inventory holds this weapon at all (plated or not). Storage containers are skipped.
-    // True when the player's inventory holds this weapon at all (plated or not).
-    // Storage containers are skipped. Every manager that holds the item is logged, so a wrong
-    // "in inventory = True" can be traced to the exact container.
-    // True when the player's inventory holds this weapon. Storage containers are skipped.
-    // The parent chain is walked by hand: GetComponentInParent ignores INACTIVE objects, and the
-    // game deactivates a rack hook once an item is placed in it - that made a stored knife count
-    // as "in inventory" and blocked the world spawn.
+    // Есть ли у игрока это оружие (покрытое или нет). Хранилища (стеллаж, станок, сундуки)
+    // исключаются: цепочка родителей обходится вручную, потому что GetComponentInParent
+    // игнорирует НЕАКТИВНЫЕ объекты, а игра гасит хук стеллажа после укладки предмета —
+    // из-за этого лежащий на стеллаже нож считался «в инвентаре» и блокировал мировой спавн.
     public static bool InventoryHas(WeaponDef def)
     {
         if (def.Id < 0) return false;
@@ -747,8 +784,7 @@ internal static class PlatedWeapons
                     if (list != null && list.Count > 0) { storage = list[0]; break; }
                 }
 
-                string path = manager.name;
-                for (var t = manager.transform.parent; t != null; t = t.parent) path = t.name + "/" + path;
+                string path = ManagerPath(manager);
                 LogOnChange.Log($"{def.Label} inventoryHas {path}",
                                     $"'{path}' count={items.Count} active={manager.gameObject.activeInHierarchy} " +
                     $"storage={(storage != null ? storage.name : "NONE")}");
@@ -784,39 +820,64 @@ internal static class PlatedWeapons
             if (rendererName.Contains(skip)) return true;
         return false;
     }
-    // The local player's own container. Enumerating every ItemInstanceManager each tick was the
-    // freeze: shelves, sleds, fires and racks add up to hundreds of interop calls. For "does the
-    // player have this weapon" only the player's container matters - and storages (rack, plater,
-    // chests) are then excluded by construction, no parent walk needed.
     private static ItemInstanceManager _playerManager;
     private static ItemInstanceManager[] _playerManagers;
     private static float _nextFind;
+    private static bool _findWarned;
+    private static bool _spawned;
+
+    // Зовётся из OnGameStart и OnAfterSpawn: иерархия игрока пересобирается каждый спавн,
+    // поэтому кэш сбрасываем и делаем ровно один скан в нужный момент.
+    internal static void OnPlayerSpawn()
+    {
+        _spawned = true;
+        _playerManager = null;
+        _playerManagers = null;
+        _nextFind = 0f;
+        _findWarned = false;
+        FindPlayerManager();
+    }
 
     private static ItemInstanceManager[] PlayerManagers()
     {
         if (_playerManager != null) return _playerManagers;   // Unity null check: gone after unload
+        if (!_spawned) return System.Array.Empty<ItemInstanceManager>();  // титул: не сканируем вообще
         if (Time.unscaledTime < _nextFind) return System.Array.Empty<ItemInstanceManager>();
-        _nextFind = Time.unscaledTime + 5f;
+        _nextFind = Time.unscaledTime + 1f;
+        FindPlayerManager();
+        return _playerManager != null ? _playerManagers : System.Array.Empty<ItemInstanceManager>();
+    }
 
+    // FindObjectsOfTypeAll ~145 мс. Раньше шёл каждые 5 с, пока контейнер не найден,
+    // то есть на титуле давал периодический фриз. Теперь основной путь — событие спавна,
+    // а этот ретрай только страховка на случай, если контейнер ещё не поднялся.
+    private static void FindPlayerManager()
+    {
         foreach (var m in Resources.FindObjectsOfTypeAll<ItemInstanceManager>())
         {
             if (m == null || !m.gameObject.scene.IsValid()) continue;
             if (m.name != "LocalPlayer") continue;
             _playerManager = m;
             _playerManagers = new[] { m };
+            _findWarned = false;
             RLog.Msg("[Plater] player item container found: 'LocalPlayer'");
-            return _playerManagers;
+            return;
         }
-        RLog.Warning("[Plater] player item container 'LocalPlayer' not found yet");
-        return System.Array.Empty<ItemInstanceManager>();
+        if (!_findWarned)
+        {
+            _findWarned = true;
+            RLog.Warning("[Plater] player item container 'LocalPlayer' not found yet");
+        }
     }
     public static void ResetWorld()
     {
         Modules.Clear();
-        foreach (var d in All) { if (d == null) continue; d.HeldModel = null; d.HeldPlated = false; d.HeldLastActive = 0f; }
-        _playerManager = null; _playerManagers = null; _nextFind = 0f;
-        _gatheringLocator = null;
+        foreach (var d in All) { if (d == null) continue; d.HeldModel = null; d.HeldPlated = false; d.HeldLastActive = -1000f; }
+        _playerManager = null; _playerManagers = null; _nextFind = 0f; _findWarned = false; _spawned = false;
+        _gatheringLocator = null; _nextAnimationPoll = 0f; _nextLocatorSearch = 0f;
         _invCheckedAt.Clear(); _invPlated.Clear();
+        _platers.Clear(); _nextPrepare = 0f;
+        _animPainted.Clear(); _paths.Clear();
     }
 }
 
@@ -826,6 +887,7 @@ internal static class PlatingStructureAwakePatch
 {
     private static void Postfix(ItemPlatingStructure __instance)
     {
+        PlatedWeapons.TrackPlater(__instance);   // до Prepare: чтобы попал в реплей списка
         PlatedWeapons.Prepare();
         PlatedWeapons.AddToStructure(__instance);
     }

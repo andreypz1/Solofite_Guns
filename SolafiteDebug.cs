@@ -40,6 +40,7 @@ internal static class SolafiteDebug
         Safe(WeaponRacks.Poll);
         Safe(SkinningKnifeGate.Poll);
         Safe(StickSpecific.Poll);
+        Safe(LogOnChange.Tick);
     }
 
     // ---------------------------------------------------------------- F10
@@ -61,6 +62,9 @@ internal static class SolafiteDebug
             foreach (var m in r.sharedMaterials)
             {
                 if (m == null || !m.HasProperty("_GoldAmount")) continue;
+                // Только per-instance: запись в ассетный материал утекает на все копии предмета
+                // и переживает перезагрузку мира.
+                if (!m.name.Contains("OnItemInstance")) continue;
 
                 m.SetColor("_GoldAlbedo", new Color(0.821f, 0.701f, 0.430f, 0f));
                 m.SetFloat("_GoldSmoothness", 0.81f);
@@ -72,7 +76,7 @@ internal static class SolafiteDebug
             }
         }
 
-        if (changed == 0) RLog.Warning("[SolafiteDebug] Nothing to paint: no held renderer with _GoldAmount");
+        if (changed == 0) RLog.Warning("[SolafiteDebug] Nothing to paint: no held per-instance (*OnItemInstance) material with _GoldAmount");
     }
 
     private static void Safe(Action action)
@@ -693,9 +697,9 @@ internal static class SolafiteDebug
                 catch (Exception e) { sb.AppendLine($"    uv/tris failed: {e.GetType().Name}"); }
             }
             foreach (var m in r.sharedMaterials)
-                if (m != null && m.HasProperty("_GoldAmount")) mat = m;
+                if (m != null && m.HasProperty("_GoldAmount") && m.name.Contains("OnItemInstance")) mat = m;
         }
-        if (mat == null) { sb.AppendLine("no _GoldAmount material under ShovelHeld"); Save("SolafiteDump_ShovelVisuals.txt", sb.ToString()); return; }
+        if (mat == null) { sb.AppendLine("no per-instance (*OnItemInstance) _GoldAmount material under ShovelHeld"); Save("SolafiteDump_ShovelVisuals.txt", sb.ToString()); return; }
         if (mat.GetFloat("_GoldAmount") > 0.5f)
         {
             mat.SetFloat("_GoldAmount", 0f);
@@ -725,6 +729,7 @@ internal static class SolafiteDebug
             }
             mask.SetPixels32(px);
             mask.Apply(false, false);
+            mask.hideFlags = HideFlags.HideAndDontSave;
             sb.AppendLine($"mask from '{src.name}': {100f * white / px.Length:0.#}% metal");
         }
         finally { RenderTexture.active = prev; RenderTexture.ReleaseTemporary(rt); }

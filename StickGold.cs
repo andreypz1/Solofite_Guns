@@ -1,10 +1,7 @@
 using System.Collections.Generic;
-using System.Reflection;
 using HarmonyLib;
-using RedLoader;
 using Sons.Gameplay;
 using Sons.Inventory;
-using TheForest.Items.Inventory;
 using UnityEngine;
 
 namespace SolafiteGuns;
@@ -19,12 +16,12 @@ internal static class StickGold
     private static MaterialPropertyBlock _block;
     private static InWorldLayoutItemGroup _slotGroup;
 
+    // Кэш модели в слоте станка: не обходим иерархию каждый кадр.
+    private static GameObject _slotModel;
+    private static float _slotModelScanAt;
+
+    // Взводится на время цикла покрытия, пока в слоте ещё 392. После конверсии снимается.
     internal static bool PlatedInMachine;
-    internal static float PlatedTakeoutAt = -100f;
-    internal static bool SwapPending;
-    internal static bool Swapping;
-    internal static int SwapBaseline;
-    internal static float SwapPendingAt;
 
     private static readonly int GoldId = Shader.PropertyToID("_GoldAmount");
     private static readonly int AlbedoId = Shader.PropertyToID("_GoldAlbedo");
@@ -48,49 +45,63 @@ internal static class StickGold
         Roots.Add(root);
     }
 
-    internal static void TrackSlot(InWorldLayoutItemGroup g) { if (g != null) _slotGroup = g; }
-
-    internal static bool SlotEmpty()
+    // Зовётся из PlateItem-префикса и из конверсии: слот станка, а не любой слот с палкой.
+    internal static void TrackSlot(InWorldLayoutItemGroup g)
     {
-        return _slotGroup != null && _slotGroup.GetCurrentCount() == 0;
+        if (g == null) return;
+        _slotGroup = g;
+        _slotModel = null;
+        _slotModelScanAt = 0f;
     }
 
-    // Каждый кадр: при наведении игра сбрасывает золото постоянно, редкий поллинг не успевает.
+
     internal static void Poll()
     {
-        TrySwap();
         for (int i = Roots.Count - 1; i >= 0; i--)
         {
             var g = Roots[i];
-            if (g == null) { Roots.RemoveAt(i); continue; }
+            if (g == null)
+            {
+                Cached.Remove(Roots[i].Pointer); RescanAt.Remove(Roots[i].Pointer);
+                Roots.RemoveAt(i);
+                continue;
+            }
             EnsureGold(g);
         }
 
-        if (_slotGroup == null || !PlatedInMachine) return;
-        foreach (var t in _slotGroup.GetComponentsInChildren<Transform>(true))
-            if (t != null && t.name == "Stick(Clone)") { EnsureGold(t.gameObject); break; }
+        if (_slotGroup == null || !PlatedInMachine) { _slotModel = null; return; }
+        if (_slotModel == null && Time.unscaledTime >= _slotModelScanAt)
+        {
+            _slotModelScanAt = Time.unscaledTime + 0.5f;
+            foreach (var t in _slotGroup.GetComponentsInChildren<Transform>(true))
+                if (t != null && t.name == "Stick(Clone)") { _slotModel = t.gameObject; break; }
+        }
+        if (_slotModel != null) EnsureGold(_slotModel);
+    }
+
+    // После конверсии в слоте 9392 — он покрыт по факту существования, флаг не нужен.
+    internal static void Disarm()
+    {
+        PlatedInMachine = false;
     }
 
     private static void EnsureGold(GameObject root)
     {
         var ptr = root.Pointer;
-        if (!Cached.TryGetValue(ptr, out var rs) || rs == null || rs.Length == 0 ||
-            !RescanAt.TryGetValue(ptr, out var at) || Time.unscaledTime >= at)
+        // Рескан строго по таймеру: пустой результат тоже кэшируется.
+        if (!Cached.TryGetValue(ptr, out var rs) || !RescanAt.TryGetValue(ptr, out var at) ||
+            Time.unscaledTime >= at)
         {
-            rs = root.GetComponentsInChildren<Renderer>(true);
-            Cached[ptr] = rs;
             RescanAt[ptr] = Time.unscaledTime + 1f;
+            rs = GoldRenderers(root);
+            Cached[ptr] = rs;
         }
-        if (rs == null) return;
+        if (rs == null || rs.Length == 0) return;
 
         if (_block == null) _block = new MaterialPropertyBlock();
         foreach (var r in rs)
         {
             if (r == null) continue;
-            bool hasGold = false;
-            foreach (var m in r.sharedMaterials)
-                if (m != null && m.HasProperty("_GoldAmount")) { hasGold = true; break; }
-            if (!hasGold) continue;
 
             r.GetPropertyBlock(_block);
             if (_block.GetFloat(GoldId) > 0.5f) continue;
@@ -103,44 +114,26 @@ internal static class StickGold
             LogOnChange.Log($"StickGold {root.name}/{r.name}", "gold via property block");
         }
     }
-    // Добавление предмета асинхронное: сразу после AddItem счётчик ещё старый.
-    // Ждём, пока палка реально осядет, и только тогда меняем её на клон.
-    private static void TrySwap()
+
+    // sharedMaterials аллоцирует массив — трогаем его только на рескане, не каждый кадр.
+    private static Renderer[] GoldRenderers(GameObject root)
     {
-        if (!SwapPending || Swapping) return;
-        var inv = TheForest.Utils.LocalPlayer.Inventory;
-        if (inv == null) return;
-
-        int now = inv.AmountOf(StickSpecific.BaseId);
-        if (now > SwapBaseline)
+        var all = root.GetComponentsInChildren<Renderer>(true);
+        var list = new List<Renderer>(all.Length);
+        foreach (var r in all)
         {
-            Swapping = true;
-            try
-            {
-                inv.RemoveItem(StickSpecific.BaseId, 1);
-                inv.AddItem(StickSpecific.Id, 1, true, false, null);
-                PlatedInMachine = false;
-                PlatedTakeoutAt = -100f;
-                RLog.Msg($"[Stick] swapped 392 -> 9392; now392={inv.AmountOf(StickSpecific.BaseId)} " +
-                         $"now9392={inv.AmountOf(StickSpecific.Id)}");
-            }
-            catch (System.Exception e) { RLog.Error("[Stick] swap: " + e); }
-            finally { Swapping = false; SwapPending = false; }
-            return;
+            if (r == null) continue;
+            foreach (var m in r.sharedMaterials)
+                if (m != null && m.HasProperty("_GoldAmount")) { list.Add(r); break; }
         }
-
-        if (Time.unscaledTime - SwapPendingAt > 2f)
-        {
-            SwapPending = false;
-            RLog.Msg("[Stick] swap timeout — stick never landed");
-        }
+        return list.ToArray();
     }
 
     internal static void ResetWorld()
     {
         Roots.Clear(); Cached.Clear(); RescanAt.Clear();
-        _slotGroup = null; PlatedInMachine = false; PlatedTakeoutAt = -100f;
-        SwapPending = false; Swapping = false;
+        _slotGroup = null; _slotModel = null; _slotModelScanAt = 0f;
+        PlatedInMachine = false;
     }
 }
 
@@ -163,67 +156,4 @@ internal static class StickGoldTrackPatch
         if (__0 == null || __1 == null || __0._itemID != StickSpecific.Id) return;
         StickGold.Track(__1);
     }
-}
-
-[HarmonyPatch(typeof(ItemStorageHookPoint), "CreateLayoutGroupForItem")]
-internal static class StickSlotTrackPatch
-{
-    private static void Postfix(int __0, InWorldLayoutItemGroup __result)
-    {
-        if (__result != null && __0 == StickSpecific.BaseId) StickGold.TrackSlot(__result);
-    }
-}
-
-// Флаг «достали палку из станка». Без проверки модуля: у стаковой палки modules=0.
-[HarmonyPatch(typeof(InWorldLayoutItemGroup), "RemoveItem", new[] { typeof(bool) })]
-internal static class StickTakeoutFlagPatch
-{
-    private static void Prefix(InWorldLayoutItemGroup __instance)
-    {
-        if (__instance == null || __instance._itemId != StickSpecific.BaseId) return;
-        if (!StickGold.PlatedInMachine) return;
-        StickGold.PlatedTakeoutAt = Time.unscaledTime;
-        RLog.Msg("[Stick] takeout from plater flagged");
-    }
-}
-
-// Конверсия: аргументы AddItem НЕ трогаем (подмена id/экземпляра ломала передачу
-// предмета и сбрасывала покрытие у другого оружия). Даём игре добавить палку,
-// затем меняем одну 392 на одну 9392. Защита от реентерабельности обязательна.
-[HarmonyPatch]
-internal static class StickConvertOnAddPatch
-{
-
-    private static IEnumerable<MethodBase> TargetMethods()
-    {
-        foreach (var m in AccessTools.GetDeclaredMethods(typeof(PlayerInventory)))
-        {
-            if (m.Name != "AddItem") continue;
-            var ps = m.GetParameters();
-            if (ps.Length == 0 || ps[0].ParameterType != typeof(int)) continue;
-            yield return m;
-        }
-    }
-
-    private static void Prefix(object[] __args)
-    {
-        if (StickGold.Swapping) return;
-        if (__args == null || __args.Length == 0) return;
-        if (!(__args[0] is int id) || id != StickSpecific.BaseId) return;
-
-        var inv = TheForest.Utils.LocalPlayer.Inventory;
-        if (inv == null) return;
-
-        // Только «достали покрытую палку из станка». Путь по экземпляру убран:
-        // покрытый 392 может просто перекладываться (стеллаж ↔ инвентарь),
-        // и тогда свап ложно взводился на следующую чужую палку.
-        if (!StickGold.PlatedInMachine) return;
-        if (!StickGold.SlotEmpty() && Time.unscaledTime - StickGold.PlatedTakeoutAt > 2f) return;
-
-        StickGold.SwapBaseline = inv.AmountOf(StickSpecific.BaseId);
-        StickGold.SwapPendingAt = Time.unscaledTime;
-        StickGold.SwapPending = true;
-        RLog.Msg($"[Stick] takeout detected baseline={StickGold.SwapBaseline}");
-    }
-
 }

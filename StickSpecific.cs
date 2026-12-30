@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -24,22 +23,23 @@ internal static class StickSpecific
     public const int Id = 9392;
     public const int BaseId = 392;
 
-    private static Vector3 _matPos = new Vector3(-1.18f, 0.01f, 0.38f);
-    private static Vector3 _matEuler = new Vector3(10f, 90f, 0f);
+    private static Vector3 _matPos = new Vector3(-0.07f, 0.06f, 0.90f);
+    private static Vector3 _matEuler = new Vector3(10f, 0f, 0f);
     private static InventoryLayoutItemGroup _mat;
     private static bool _matPainted;
     private static bool _moveMode;
     private static bool _propDone;
     private static bool _worldDone;
 
-    private static readonly List<GameObject> _goldRoots = new();
-    private static readonly HashSet<IntPtr> _painted = new();
     private static float _nextGold;
     private static float _nextFileCheck;
     private static DateTime _fileTime;
 
     private const float RotateStep = 5f;
     private const float MoveStep = 0.01f;
+    // Позиция станка, где покрыли палку. Читает AlreadyPlatedPatch:
+    // флаг PlatedInMachine глобальный, а станков в мире может быть несколько.
+    internal static Vector3 PlatedPlaterPos;
 
     private static string FilePath =>
         Path.Combine(Directory.GetCurrentDirectory(), "UserData", "SolafiteGuns_StickMat.txt");
@@ -49,9 +49,12 @@ internal static class StickSpecific
     {
         try
         {
+            // OnSdkInitialized отрабатывает на титуле, когда базы предметов ещё нет.
+            // Молча выходим: повторится из OnBeforeLoadSave / OnGameStart.
+            if (PlatedWeapons.Baton.Data == null) return;
             if (ItemTools.IsItemRegistered(Id)) return;
             var src = ItemDatabaseManager.ItemById(BaseId);
-            if (src == null) { RLog.Warning("[Stick] ItemById(392)=null"); return; }
+            if (src == null) return;
 
             var item = UnityEngine.Object.Instantiate(src);
             item._id = Id;
@@ -70,7 +73,7 @@ internal static class StickSpecific
 
             RLog.Msg($"[Stick] clone registered id={Id}; vanilla 392 title still '{src._uiData._title}'");
         }
-        catch (Exception e) { RLog.Error("[Stick] RegisterClone: " + e); }
+        catch (Exception e) { RLog.Warning("[Stick] RegisterClone: " + e.Message); }
     }
 
     private static void LimitToOne(ItemData item)
@@ -109,7 +112,10 @@ internal static class StickSpecific
             {
                 _worldDone = true;
                 foreach (var s in Resources.FindObjectsOfTypeAll<ItemPlatingStructure>())
+                {
                     PlatedWeapons.AddInputToStructure(PlatedWeapons.StickInput, s);
+                    EnsureUpgradedTemplate(s);
+                }
             }
             BuildMat();
             EnsureProp();
@@ -224,6 +230,122 @@ internal static class StickSpecific
 
 
 
+
+    // Покрытие входа 392 в станке. Вызывается только из PlateItem-префикса.
+    internal static bool PlateStickInPlater(ItemPlatingStructure s)
+    {
+        if (s == null) return false;
+        var hook = s._itemStorageHookPoint;
+        var cur = hook != null ? hook._layoutItemGroup : null;
+        if (cur == null || cur._itemId != BaseId) return false;
+
+        StickGold.TrackSlot(cur);
+
+        var storage = cur._storage;
+        var mgr = storage != null ? storage.ItemInstanceManager : null;
+        if (mgr == null) return false;
+
+        // Взводим только когда покрытие реально состоялось.
+        StickGold.PlatedInMachine = true;
+        PlatedPlaterPos = s.transform.position;
+
+        var items = mgr.GetAllItemsOfType(BaseId);
+        if (items != null)
+            for (int i = 0; i < items.Count; i++)
+            {
+                var it = items[i];
+                if (it == null) continue;
+                ItemPlatingItemInstanceModule m;
+                if (!it.TryGetModule(out m) || m == null) it.GetOrAddModule(out m);
+                if (m == null) continue;
+                m.SetIsPlated(true);
+                PlatedWeapons.EnsureDamage(PlatedWeapons.StickInput, m);
+            }
+
+        hook.SetGoldState(true, false);
+        var li = cur._layoutItems;
+        if (li != null)
+            for (int i = 0; i < li.Count; i++)
+                if (li[i] != null) li[i].GoldPlate(true, false);
+
+        return true;
+    }
+    // Шаблон слота для 9392: без него после сейва CreateLayoutGroupForItem(9392) не найдёт куда лечь.
+    // В whitelist НЕ добавляем — покрытую палку нельзя класть в станок как вход.
+    internal static void EnsureUpgradedTemplate(ItemPlatingStructure s)
+    {
+        if (s == null || s.gameObject == null || !s.gameObject.scene.IsValid()) return;
+        if (s.TryCast<GoldArmorPlatingStructure>() != null) return;
+        var hook = s._itemStorageHookPoint;
+        var groups = hook != null ? hook._itemLayoutGroups : null;
+        if (groups == null) return;
+
+        InWorldLayoutItemGroup donor = null;
+        for (int i = 0; i < groups.Count; i++)
+        {
+            var g = groups[i];
+            if (g == null) continue;
+            if (g._itemId == Id) return;          // уже есть
+            if (g._itemId == BaseId) donor = g;   // шаблон входа
+        }
+        if (donor == null) return;
+
+        var data = ItemDatabaseManager.ItemById(Id);
+        if (data == null) return;
+
+        var copy = UnityEngine.Object.Instantiate(donor, donor.transform.parent);
+        copy.name = "UpgradedStickPlaterLayoutGroup";
+        copy._itemId = Id;
+        copy._itemData = data;
+        foreach (var ir in copy.GetComponentsInChildren<ItemRenderable>(true)) ir._itemId = Id;
+        groups.Add(copy);
+        SlotPose.SetContext(copy, false);
+        RLog.Msg($"[Stick] plater template for {Id} created from '{donor.name}'");
+    }
+
+    // Конверсия прямо в слоте: дальше игрой занимается ванильный 9392.
+    internal static bool ConvertPlaterSlot(ItemPlatingStructure s)
+    {
+        if (s == null) return false;
+        var hook = s._itemStorageHookPoint;
+        var cur = hook != null ? hook._layoutItemGroup : null;
+        if (cur == null || cur._itemId != BaseId) return false;
+        if (cur.GetCurrentCount() <= 0) return false;
+
+        var storage = cur._storage;
+        var mgr = storage != null ? storage.ItemInstanceManager : null;
+        if (mgr == null) return false;
+        var data = ItemDatabaseManager.ItemById(Id);
+        if (data == null) return false;
+
+        EnsureUpgradedTemplate(s);
+
+        int removed = mgr.RemoveItems(BaseId, 1, false);
+        if (removed <= 0) { RLog.Warning("[Stick] convert: RemoveItems вернул 0"); return false; }
+
+        var inst = new ItemInstance(Id);
+        if (inst._data == null) inst.Initialize(Id);
+        if (!mgr.TryAddItem(inst, false))
+        {
+            mgr.TryAddItems(BaseId, removed, false);
+            RLog.Warning("[Stick] convert: TryAddItem(9392) не прошёл — откат в 392");
+            return false;
+        }
+
+        cur._itemId = Id;
+        cur._itemData = data;
+        cur.RefreshItems();
+
+        // Флаг покрытия больше не нужен: в слоте 9392, он покрыт по факту существования.
+        StickGold.Disarm();
+
+        RLog.Msg($"[Stick] converted in plater 392 -> {Id} " +
+                 $"(mgr392={mgr.GetItemCount(BaseId)} mgr9392={mgr.GetItemCount(Id)})");
+        return true;
+    }
+
+
+
     public static void Poll()
     {
         StickGold.Poll();
@@ -236,7 +358,6 @@ internal static class StickSpecific
 
         if (Time.unscaledTime < _nextGold) return;
         _nextGold = Time.unscaledTime + 0.5f;
-
 
         PaintMat();
     }
@@ -288,7 +409,7 @@ internal static class StickSpecific
     public static void ResetWorld()
     {
         _mat = null; _matPainted = false; _propDone = false; _worldDone = false; _moveMode = false;
-        _goldRoots.Clear(); _painted.Clear();
+        PlatedPlaterPos = Vector3.zero;
     }
 
     // ---------------------------------------------------------------- файл позы
@@ -461,6 +582,7 @@ internal static class StickPlaterAwakePatch
     {
         StickSpecific.EnsureInput();
         PlatedWeapons.AddInputToStructure(PlatedWeapons.StickInput, __instance);
+        StickSpecific.EnsureUpgradedTemplate(__instance);
     }
 }
 
@@ -479,39 +601,26 @@ internal static class StickPlateItemPatch
             var cur = hook != null ? hook._layoutItemGroup : null;
             if (cur == null || cur._itemId != StickSpecific.BaseId) return true;
 
-            StickGold.TrackSlot(cur);
-            StickGold.PlatedInMachine = true;
-
-            var storage = cur._storage;
-            var mgr = storage != null ? storage.ItemInstanceManager : null;
-            if (mgr == null) return false;
-
-            var items = mgr.GetAllItemsOfType(StickSpecific.BaseId);
-            if (items != null)
-                for (int i = 0; i < items.Count; i++)
-                {
-                    var it = items[i];
-                    if (it == null) continue;
-                    ItemPlatingItemInstanceModule m;
-                    if (!it.TryGetModule(out m) || m == null) it.GetOrAddModule(out m);
-                    if (m == null) continue;
-                    m.SetIsPlated(true);
-                    PlatedWeapons.EnsureDamage(PlatedWeapons.StickInput, m);
-                }
-
-            hook.SetGoldState(true, false);
-            var li = cur._layoutItems;
-            if (li != null)
-                for (int i = 0; i < li.Count; i++)
-                    if (li[i] != null) li[i].GoldPlate(true, false);
-
-            RLog.Msg("[Stick] plated 392 in plater (custom PlateItem)");
+            if (StickSpecific.PlateStickInPlater(__instance))
+                RLog.Msg("[Stick] plated 392 in plater (custom PlateItem)");
             return false;
         }
         catch (System.Exception e)
         {
+            // Не откатываемся на нативный метод: для 392 он заведомо бросает.
             RLog.Warning("[Stick] PlateItem prefix failed: " + e.Message);
-            return true;
+            return false;
         }
+    }
+}
+// Автоконверсия по завершении цикла. forcedStop=true — цикл прерван, предмет возвращается без апгрейда.
+[HarmonyPatch(typeof(ItemPlatingStructure), "CompletePlatingProcess")]
+internal static class StickConvertOnCompletePatch
+{
+    private static void Postfix(ItemPlatingStructure __instance, bool __0)
+    {
+        if (__0) return;
+        try { StickSpecific.ConvertPlaterSlot(__instance); }
+        catch (System.Exception e) { RLog.Warning("[Stick] convert on complete: " + e.Message); }
     }
 }

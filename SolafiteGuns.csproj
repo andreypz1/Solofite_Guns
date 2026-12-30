@@ -44,7 +44,7 @@
 			<HintPath>$(GameDir)\_RedLoader\net6\SonsSdk.dll</HintPath>
 		</Reference>
 		<Reference Include="Unity.Localization">
-		  <HintPath>..\..\..\..\..\..\Program Files (x86)\Steam\steamapps\common\Sons Of The Forest\_Redloader\Game\Unity.Localization.dll</HintPath>
+			<HintPath>$(GameDir)\_RedLoader\Game\Unity.Localization.dll</HintPath>
 		</Reference>
 		<Reference Include="UnityEngine">
 			<HintPath>$(GameDir)\_RedLoader\Game\UnityEngine.dll</HintPath>
@@ -107,6 +107,7 @@
 	<!-- Copy-to-game: только если GameDir задан извне и существует. Отключается -p:DisableCopyToGame=True. -->
 	<Target Name="CopyToGame" AfterTargets="Build" Condition="'$(DisableCopyToGame)' != 'true' and '$(GameDir)' != '' and Exists('$(GameDir)')">
 		<Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameDir)\Mods\" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFolder="$(GameDir)\Mods\" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)$(TargetName).pdb')" />
 		<Copy SourceFiles="$(MSBuildProjectDirectory)\manifest.json" DestinationFolder="$(GameDir)\Mods\$(ModId)\" SkipUnchangedFiles="true" />
 	</Target>
 	<!-- Release-zip в раскладке лоадера: Mods/SolafiteGuns.dll + Mods/SolafiteGuns/manifest.json. -->

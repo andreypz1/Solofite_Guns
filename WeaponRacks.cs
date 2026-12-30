@@ -15,20 +15,11 @@ namespace SolafiteGuns;
 /// </summary>
 internal static class WeaponRacks
 {
-    private static float _next;
     private static bool _installed;
 
     public static void Poll()
     {
         Install();
-        if (Time.unscaledTime < _next) return;
-        _next = Time.unscaledTime + 3f;
-    }
-    // One scan per world load, for racks that already exist before hooks fire. No timer scans.
-    public static void LoadScan()
-    {
-        Install();
-        foreach (var hook in Resources.FindObjectsOfTypeAll<ItemStorageHookPoint>()) EnsureSlots(hook);
     }
 
     // Idempotent: returns silently when the slot is already there, so any caller is safe.

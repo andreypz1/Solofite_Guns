@@ -32,6 +32,8 @@ internal static class SlotPose
         public InWorldLayoutItemGroup Group;
         public float CreatedAt;
         public bool ModelSeen;
+        public List<Transform> Models;   // кэш моделей слота вместо обхода каждый кадр
+        public float NextScan;
     }
 
     private struct Pose
@@ -102,36 +104,79 @@ internal static class SlotPose
 
     private static void ApplyAll()
     {
+        float now = Time.unscaledTime;
         foreach (var slot in Slots)
         {
             var def = slot.Def;
             if (def == null || slot.Group == null) continue;
             int ctx = ContextOf(slot.Group);
-            if (ctx == CtxNone) continue; // not parented yet: leave vanilla pose
+            if (ctx == CtxNone) continue;
             if (def == _lastTracked) _lastContext = ctx;
+
+            // Мёртвую модель выкидываем и пересканируем в этом же кадре:
+            // игра пересоздаёт её при подгрузке и при смене материала.
+            bool stale = false;
+            if (slot.Models != null)
+                for (int i = slot.Models.Count - 1; i >= 0; i--)
+                    if (slot.Models[i] == null) { slot.Models.RemoveAt(i); stale = true; }
+
+            bool hunting = slot.Models == null || slot.Models.Count == 0;
+            // Первые 5 секунд жизни слота ищем каждый кадр — поза встаёт на первом кадре модели.
+            // Дальше редкий опрос, чтобы пустой слот не сканировался вечно.
+            bool fastHunt = hunting && now - slot.CreatedAt <= 0.5f;
+
+            if (fastHunt || stale || now >= slot.NextScan)
+            {
+                slot.NextScan = now + (slot.ModelSeen ? 1f : 0.2f);
+                CollectModels(slot, def);
+            }
+            if (slot.Models == null || slot.Models.Count == 0) continue;
+
+            if (!slot.ModelSeen)
+            {
+                slot.ModelSeen = true;
+                var first = slot.Models[0];
+                RLog.Msg($"[{def.Label}] slot model first seen {now - slot.CreatedAt:0.00} s after the slot was created, " +
+                         $"context={(ctx == CtxRack ? "rack" : "plater")}, slot's own pose: pos={first.localPosition} euler={first.localEulerAngles}");
+            }
 
             var euler = EulerOf(def, ctx);
             var offset = OffsetOf(def, ctx);
+            if (euler == Vector3.zero && offset == Vector3.zero) continue;
 
-            foreach (var model in slot.Group.GetComponentsInChildren<Transform>(true))
+            var rotation = Quaternion.Euler(euler);   // один раз на слот, не на модель
+            for (int i = slot.Models.Count - 1; i >= 0; i--)
             {
-                if (model == null || model.name != def.SlotModelName) continue;
-                if (!slot.ModelSeen)
-                {
-                    slot.ModelSeen = true;
-                    RLog.Msg($"[{def.Label}] slot model first seen {Time.unscaledTime - slot.CreatedAt:0.00} s after the slot was created, " +
-                             $"context={(ctx == CtxRack ? "rack" : "plater")}, slot's own pose: pos={model.localPosition} euler={model.localEulerAngles}");
-                }
+                var model = slot.Models[i];
+                if (model == null) { slot.Models.RemoveAt(i); continue; }
                 if (!Originals.TryGetValue(model.Pointer, out var original))
                 {
                     original = new Pose { Position = model.localPosition, Rotation = model.localRotation };
                     Originals[model.Pointer] = original;
                 }
-                if (euler == Vector3.zero && offset == Vector3.zero) continue;
-                model.localPosition = original.Position + offset;
-                model.localRotation = Quaternion.Euler(euler) * original.Rotation;
+
+                var wantPos = original.Position + offset;
+                var wantRot = rotation * original.Rotation;
+
+                // Пишем только при отличии: сеттер грязнит матрицы всего поддерева.
+                var curPos = model.localPosition;
+                if (curPos.x != wantPos.x || curPos.y != wantPos.y || curPos.z != wantPos.z)
+                    model.localPosition = wantPos;
+
+                var curRot = model.localRotation;
+                if (curRot.x != wantRot.x || curRot.y != wantRot.y || curRot.z != wantRot.z || curRot.w != wantRot.w)
+                    model.localRotation = wantRot;
             }
         }
+    }
+
+    private static void CollectModels(Tracked slot, WeaponDef def)
+    {
+        if (slot.Models == null) slot.Models = new List<Transform>();
+        slot.Models.Clear();
+        if (string.IsNullOrEmpty(def.SlotModelName)) return;
+        foreach (var t in slot.Group.GetComponentsInChildren<Transform>(true))
+            if (t != null && t.name == def.SlotModelName) slot.Models.Add(t);
     }
 
     private static bool HandleKeys()

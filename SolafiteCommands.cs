@@ -53,4 +53,5 @@ public static class SolafiteCommands
     [DebugCommand("sfstickinfo")] public static void StickInfo(string a) => StickSpecific.CmdInfo(a);
     [DebugCommand("sfstickhand")] public static void StickHand(string a) => StickSpecific.CmdHand(a);
     [DebugCommand("sfstickpose")] public static void StickPose(string a) => StickSpecific.CmdPose(a);
+    [DebugCommand("sftrace")] public static void Trace(string a) => Diag.CmdTrace(a);
 }

@@ -95,8 +95,6 @@ internal static class SetSkinnedPatch
         var knife = PlatedWeapons.Knife;
         bool plated = PlatedWeapons.IsToolPlated(knife);
 
-        RLog.Msg($"[Skinning] VailActor.SetSkinned({__0}, {__1}) on '{__instance.name}', " +
-                 $"_skinningPickup = {SkinningDiag.Describe(__instance._skinningPickup)}, plated knife = {plated}");
 
         _roll = __0 && plated && knife.SkinningBonusChance > 0f && UnityEngine.Random.value < knife.SkinningBonusChance;
     }
@@ -104,55 +102,17 @@ internal static class SetSkinnedPatch
     private static void Postfix(VailActor __instance, bool __0)
     {
         var helper = __instance._skinningPickup;
-        if (!__0 || helper == null) return;
+        if (!__0 || helper == null) { _roll = false; return; }
 
         foreach (var pickup in helper.GetComponentsInChildren<PickUp>(true))
         {
-            RLog.Msg($"[Skinning]   helper PickUp '{pickup.name}': _itemId={pickup._itemId}, _amountToAdd={pickup._amountToAdd}, " +
-                     $"_amount=[{SkinningDiag.Props(pickup._amount)}], _remainingItemCountNotCollected={pickup._remainingItemCountNotCollected}");
-
             if (!_roll || !SkinningDiag.IsBonusTarget(pickup._itemId)) continue;
 
-            if (pickup._amountToAdd > 0)
-            {
-                pickup._amountToAdd += 1;
-                RLog.Msg($"[Skinning]   bonus! _amountToAdd -> {pickup._amountToAdd}");
-            }
-            else if (SkinningDiag.BumpRange(pickup))
-            {
-                RLog.Msg($"[Skinning]   bonus! amount range raised: [{SkinningDiag.Props(pickup._amount)}]");
-            }
-            else
-            {
-                RLog.Warning("[Skinning]   bonus rolled, but there is nothing to raise");
-            }
+            if (pickup._amountToAdd > 0) pickup._amountToAdd += 1;
+            else if (!SkinningDiag.BumpRange(pickup))
+                RLog.Warning("[Skinning] bonus rolled, but there is nothing to raise");
         }
 
         _roll = false;
     }
-}
-
-// What the player actually collects: logged when a skinning helper is taken.
-[HarmonyPatch(typeof(PickUp), "Take")]
-internal static class HelperTakePatch
-{
-    private static void Prefix(PickUp __instance)
-    {
-        if (!__instance.name.Contains("SkinningPickupHelper")) return;
-
-        RLog.Msg($"[Skinning] helper taken: '{__instance.name}', _itemId={__instance._itemId}, _amountToAdd={__instance._amountToAdd}, " +
-                 $"_amount=[{SkinningDiag.Props(__instance._amount)}]");
-    }
-}
-
-[HarmonyPatch(typeof(VailActorNetworked), "OnSkinned")]
-internal static class OnSkinnedPatch
-{
-    private static void Prefix() => RLog.Msg("[Skinning] VailActorNetworked.OnSkinned");
-}
-
-[HarmonyPatch(typeof(VailActorNetworked), "SendSkinnedEventToServer")]
-internal static class SendSkinnedPatch
-{
-    private static void Prefix() => RLog.Msg("[Skinning] VailActorNetworked.SendSkinnedEventToServer");
 }
